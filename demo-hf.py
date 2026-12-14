@@ -25,8 +25,11 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from FastV import (
+    ABLATION_VARIANTS,
     FastVConfig,
+    HybridPruningConfig,
     compute_fastv_flops_ratio,
+    compute_progressive_flops_ratio,
     load_vlm_model,
     prepare_vlm_inputs,
     resolve_handler,
@@ -46,7 +49,7 @@ def run_generation(
     processor,
     controller,
     inputs,
-    fastv_cfg: FastVConfig,
+    fastv_cfg: FastVConfig | HybridPruningConfig,
     max_new_tokens: int,
     min_new_tokens: int,
     use_cache: bool,
@@ -153,6 +156,38 @@ def parse_args() -> argparse.Namespace:
         default="{}",
         help="Optional JSON dict of keyword arguments passed to the scorer (e.g. weights/norm).",
     )
+    parser.add_argument(
+        "--progressive-variant",
+        type=str,
+        default=None,
+        choices=[*ABLATION_VARIANTS],
+        help=(
+            "Enable Query-Weighted Progressive Entropy Pruning (EADP + FlowCut Hybrid) with one of "
+            f"the 5 ablation variants: {list(ABLATION_VARIANTS)}."
+        ),
+    )
+    parser.add_argument(
+        "--keep-ratio",
+        type=float,
+        default=None,
+        help="Target visual token retention ratio in [0, 1] for progressive pruning (defaults to 1 - fastv_r).",
+    )
+    parser.add_argument(
+        "--checkpoints",
+        type=str,
+        default="2,4,6,8,12,16",
+        help="Comma-separated 1-indexed checkpoint layers for progressive pruning (default: 2,4,6,8,12,16).",
+    )
+    parser.add_argument("--gamma", type=float, default=None, help="Override Value-norm exponent gamma.")
+    parser.add_argument("--tau", type=float, default=None, help="Override query entropy temperature tau.")
+    parser.add_argument("--beta", type=float, default=None, help="Override cumulative EMA decay beta.")
+    parser.add_argument(
+        "--attn-implementation",
+        type=str,
+        default=None,
+        choices=["auto", "flash_attention_2", "sdpa", "eager"],
+        help="Attention backend (defaults to 'auto' when --progressive-variant is active, else 'eager').",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=200)
     parser.add_argument("--min-new-tokens", type=int, default=200)
     parser.add_argument(
@@ -196,28 +231,51 @@ def main() -> None:
     else:
         dtype = torch.float32
     use_cache = not args.no_cache
+    use_progressive = args.progressive_variant is not None
 
-    scorer_kwargs = json.loads(args.scorer_kwargs) if args.scorer_kwargs else {}
-    fastv_config = FastVConfig(
-        use_fastv=True,
-        fastv_k=args.fastv_k,
-        fastv_r=args.fastv_r,
-        mode=args.mode,
-        scorer=args.scorer,
-        scorer_kwargs=scorer_kwargs,
-    )
+    if use_progressive:
+        ckpts = tuple(int(x.strip()) for x in args.checkpoints.split(",") if x.strip())
+        keep_ratio = args.keep_ratio if args.keep_ratio is not None else max(0.0, 1.0 - float(args.fastv_r))
+        overrides = {"mode": args.mode}
+        if args.gamma is not None:
+            overrides["gamma"] = args.gamma
+        if args.tau is not None:
+            overrides["tau"] = args.tau
+        if args.beta is not None:
+            overrides["beta"] = args.beta
+        active_config: FastVConfig | HybridPruningConfig = HybridPruningConfig.from_variant(
+            args.progressive_variant,
+            keep_ratio=keep_ratio,
+            checkpoints=ckpts,
+            **overrides,
+        )
+        disabled_config: FastVConfig | HybridPruningConfig = HybridPruningConfig(enabled=False, keep_ratio=1.0)
+        attn_impl = args.attn_implementation or "auto"
+    else:
+        scorer_kwargs = json.loads(args.scorer_kwargs) if args.scorer_kwargs else {}
+        active_config = FastVConfig(
+            use_fastv=True,
+            fastv_k=args.fastv_k,
+            fastv_r=args.fastv_r,
+            mode=args.mode,
+            scorer=args.scorer,
+            scorer_kwargs=scorer_kwargs,
+        )
+        disabled_config = FastVConfig(use_fastv=False)
+        attn_impl = args.attn_implementation or ("sdpa" if handler.name == "qwen2_vl" else "eager")
 
     print(
         f"Loading model: {model_id} (handler={handler.name}, quantization={args.quantization}, "
-        f"dtype={dtype}, GPU={gpu_memory_gib:.2f} GiB)"
+        f"dtype={dtype}, attn={attn_impl}, GPU={gpu_memory_gib:.2f} GiB)"
     )
     model, processor, controller = load_vlm_model(
         model_id=model_id,
         handler=handler,
         quantization=args.quantization,
         dtype=dtype,
-        attn_implementation="eager",
-        fastv_config=fastv_config,
+        attn_implementation=attn_impl,
+        fastv_config=None if use_progressive else active_config,
+        progressive_config=active_config if use_progressive else None,
         device_map={"": "cuda:0"} if torch.cuda.is_available() else None,
     )
 
@@ -261,7 +319,7 @@ def main() -> None:
             processor=processor,
             controller=controller,
             inputs=inputs,
-            fastv_cfg=FastVConfig(use_fastv=False),
+            fastv_cfg=disabled_config,
             max_new_tokens=args.max_new_tokens,
             min_new_tokens=args.min_new_tokens,
             use_cache=use_cache,
@@ -271,26 +329,38 @@ def main() -> None:
         print(f"Baseline Time/token: {baseline_res['time_per_token_s']:.4f}s/token")
         print(f"Baseline Peak GPU memory: {baseline_res['peak_gpu_mem_gib']:.2f} GiB")
 
-    print("\n----------------------------FastV-------------------------------")
-    print(fastv_config.to_dict())
+    header = "Progressive Entropy Pruning (EADP + FlowCut)" if use_progressive else "FastV"
+    print(f"\n----------------------------{header}-------------------------------")
+    print(active_config.to_dict())
     print(f"GPU memory: {gpu_memory_gib:.2f} GiB")
     print(f"Model: {model_id}")
     print(f"Detected image span: {image_span}")
-    print(
-        f"Theoretical FLOPs ratio: {flops_info['flops_ratio_pct']:.1f}% "
-        f"(reduction: {flops_info['flops_reduction_pct']:.1f}%)"
-    )
 
     fastv_res = run_generation(
         model=model,
         processor=processor,
         controller=controller,
         inputs=inputs,
-        fastv_cfg=fastv_config,
+        fastv_cfg=active_config,
         max_new_tokens=args.max_new_tokens,
         min_new_tokens=args.min_new_tokens,
         use_cache=use_cache,
         stream=not args.no_stream,
+    )
+
+    if use_progressive and "layer_visual_tokens" in fastv_res["fastv_stats"]:
+        flops_info = compute_progressive_flops_ratio(
+            num_layers=num_layers,
+            layer_visual_tokens=fastv_res["fastv_stats"]["layer_visual_tokens"],
+            n_image_tokens=img_len,
+            n_text_tokens=text_len,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            swiglu=(handler.name == "qwen2_vl"),
+        )
+    print(
+        f"Theoretical FLOPs ratio: {flops_info['flops_ratio_pct']:.1f}% "
+        f"(reduction: {flops_info['flops_reduction_pct']:.1f}%)"
     )
 
     print(f"Total time taken: {fastv_res['elapsed_s']:.4f} seconds")

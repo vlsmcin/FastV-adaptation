@@ -781,6 +781,11 @@ def attach_fastv(
     adapter: Optional[BaseVLMAdapter] = None,
 ) -> FastVController:
     """Attach (or update) a ``FastVController`` on a HuggingFace VLM/LLM."""
+    prog_ctrl = getattr(model, "_progressive_controller", None)
+    if prog_ctrl is not None and hasattr(prog_ctrl, "remove"):
+        prog_ctrl.remove()
+        delattr(model, "_progressive_controller")
+
     existing = getattr(model, "_fastv_controller", None)
     if isinstance(existing, FastVController) and adapter is None:
         existing.update_config(fastv_config)
