@@ -20,6 +20,7 @@ except ImportError:  # pragma: no cover - allows pure-Python utilities without t
 
 if TYPE_CHECKING:  # pragma: no cover
     from .fastv_hf import FastVConfig, FastVController
+    from .progressive import HybridPruningConfig, ProgressiveEntropyController
 
 VICUNA_SYSTEM_PROMPT = (
     "A chat between a curious human and an artificial intelligence assistant. "
@@ -135,9 +136,15 @@ class BaseVLMHandler(ABC):
                 f"Unsupported quantization={quantization!r}; choose '4bit', '8bit', or 'none'"
             )
 
+        eff_attn = attn_implementation
+        if (eff_attn or "").strip().lower() == "auto":
+            from .progressive import resolve_attention_backend
+
+            eff_attn = resolve_attention_backend("auto", dtype=resolved_dtype)
+
         load_kwargs: Dict[str, Any] = {
             "low_cpu_mem_usage": True,
-            "attn_implementation": attn_implementation,
+            "attn_implementation": eff_attn,
         }
         if revision:
             load_kwargs["revision"] = revision
@@ -153,14 +160,31 @@ class BaseVLMHandler(ABC):
         else:
             load_kwargs["torch_dtype"] = resolved_dtype
 
+        def _try_from_pretrained(kw: Dict[str, Any]) -> Any:
+            try:
+                return model_cls.from_pretrained(model_id, **kw)
+            except TypeError:
+                kw_alt = dict(kw)
+                if "dtype" in kw_alt:
+                    kw_alt["torch_dtype"] = kw_alt.pop("dtype")
+                elif "torch_dtype" in kw_alt:
+                    kw_alt["dtype"] = kw_alt.pop("torch_dtype")
+                else:
+                    raise
+                return model_cls.from_pretrained(model_id, **kw_alt)
+
         try:
-            model = model_cls.from_pretrained(model_id, **load_kwargs)
-        except TypeError:
-            if "dtype" in load_kwargs:
-                load_kwargs["torch_dtype"] = load_kwargs.pop("dtype")
+            model = _try_from_pretrained(load_kwargs)
+        except (ImportError, ValueError) as exc:
+            msg = str(exc).lower()
+            if eff_attn == "flash_attention_2" and ("flash_attn" in msg or "flashattention" in msg or "flash attention" in msg):
+                print(
+                    f"[FastV] flash_attention_2 unavailable ({exc}); falling back to PyTorch native 'sdpa' FlashSDP."
+                )
+                load_kwargs["attn_implementation"] = "sdpa"
+                model = _try_from_pretrained(load_kwargs)
             else:
-                load_kwargs["dtype"] = load_kwargs.pop("torch_dtype")
-            model = model_cls.from_pretrained(model_id, **load_kwargs)
+                raise
 
         model.eval()
         return model
@@ -226,15 +250,22 @@ class LlavaHandler(BaseVLMHandler):
         quantization: str = "4bit",
         dtype: Optional[Any] = None,
         attn_implementation: str = "eager",
-        fastv_config: Optional[Union[FastVConfig, Dict[str, Any]]] = None,
+        fastv_config: Optional[Union[FastVConfig, HybridPruningConfig, Dict[str, Any]]] = None,
         device_map: Optional[Any] = "auto",
         revision: Optional[str] = None,
+        progressive_config: Optional[Union[HybridPruningConfig, Dict[str, Any]]] = None,
         **kwargs: Any,
-    ) -> Tuple[Any, Any, FastVController]:
+    ) -> Tuple[Any, Any, Any]:
         """Load HF ``LlavaForConditionalGeneration`` + ``AutoProcessor`` cleanly across transformers 4.45-5.x."""
         if torch is None:
             raise RuntimeError("PyTorch is required to load LLaVA models.")
         from transformers import AutoProcessor, LlavaForConditionalGeneration
+        from .progressive import HybridPruningConfig, attach_progressive_pruning
+
+        use_prog = progressive_config is not None or isinstance(fastv_config, HybridPruningConfig)
+        eff_attn = attn_implementation
+        if use_prog and attn_implementation == "eager" and kwargs.get("auto_upgrade_attn", False):
+            eff_attn = "auto"
 
         resolved_id = self.resolve_model_id(model_id)
         model = self._load_hf_model(
@@ -242,7 +273,7 @@ class LlavaHandler(BaseVLMHandler):
             model_id=resolved_id,
             quantization=quantization,
             dtype=dtype,
-            attn_implementation=attn_implementation,
+            attn_implementation=eff_attn,
             device_map=device_map,
             revision=revision,
         )
@@ -252,9 +283,13 @@ class LlavaHandler(BaseVLMHandler):
             proc_kwargs["revision"] = revision
         processor = AutoProcessor.from_pretrained(resolved_id, **proc_kwargs)
 
-        from .fastv_hf import attach_fastv
+        if use_prog:
+            prog_cfg = progressive_config if progressive_config is not None else fastv_config
+            controller: Any = attach_progressive_pruning(model, prog_cfg)  # type: ignore[arg-type]
+        else:
+            from .fastv_hf import attach_fastv
 
-        controller = attach_fastv(model, fastv_config)
+            controller = attach_fastv(model, fastv_config)  # type: ignore[arg-type]
         return model, processor, controller
 
     def format_prompt(
@@ -347,16 +382,18 @@ class Qwen2VLHandler(BaseVLMHandler):
         quantization: str = "4bit",
         dtype: Optional[Any] = None,
         attn_implementation: str = "sdpa",
-        fastv_config: Optional[Union[FastVConfig, Dict[str, Any]]] = None,
+        fastv_config: Optional[Union[FastVConfig, HybridPruningConfig, Dict[str, Any]]] = None,
         device_map: Optional[Any] = "auto",
         revision: Optional[str] = None,
+        progressive_config: Optional[Union[HybridPruningConfig, Dict[str, Any]]] = None,
         **kwargs: Any,
-    ) -> Tuple[Any, Any, FastVController]:
-        """Load HF Qwen2-VL / Qwen2.5-VL + ``AutoProcessor`` and attach ``FastVController``."""
+    ) -> Tuple[Any, Any, Any]:
+        """Load HF Qwen2-VL / Qwen2.5-VL + ``AutoProcessor`` and attach pruning controller."""
         if torch is None:
             raise RuntimeError("PyTorch is required to load Qwen2-VL models.")
         import transformers
         from transformers import AutoProcessor
+        from .progressive import HybridPruningConfig, attach_progressive_pruning
 
         resolved_id = self.resolve_model_id(model_id)
         model_cls = getattr(transformers, "AutoModelForImageTextToText", None)
@@ -411,9 +448,14 @@ class Qwen2VLHandler(BaseVLMHandler):
             proc_kwargs.pop("max_pixels", None)
             processor = AutoProcessor.from_pretrained(resolved_id, **proc_kwargs)
 
-        from .fastv_hf import attach_fastv
+        use_prog = progressive_config is not None or isinstance(fastv_config, HybridPruningConfig)
+        if use_prog:
+            prog_cfg = progressive_config if progressive_config is not None else fastv_config
+            controller: Any = attach_progressive_pruning(model, prog_cfg)  # type: ignore[arg-type]
+        else:
+            from .fastv_hf import attach_fastv
 
-        controller = attach_fastv(model, fastv_config)
+            controller = attach_fastv(model, fastv_config)  # type: ignore[arg-type]
         return model, processor, controller
 
     def format_prompt(

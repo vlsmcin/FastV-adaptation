@@ -44,6 +44,110 @@ class BaseVLMAdapter(ABC):
         """Return the self-attention submodule on ``decoder_layer``."""
         return getattr(decoder_layer, "self_attn", None)
 
+    def get_qkv_projections(self, self_attn: Any) -> Optional[Tuple[Any, Any, Any]]:
+        """Return ``(q_proj, k_proj, v_proj)`` submodules on ``self_attn`` if available."""
+        if self_attn is None:
+            return None
+        q_proj = getattr(self_attn, "q_proj", None)
+        k_proj = getattr(self_attn, "k_proj", None)
+        v_proj = getattr(self_attn, "v_proj", None)
+        if q_proj is not None and k_proj is not None and v_proj is not None:
+            return (q_proj, k_proj, v_proj)
+        return None
+
+    def get_attention_head_config(self, model: Any, self_attn: Any) -> Tuple[int, int, int]:
+        """Return ``(num_q_heads, num_kv_heads, head_dim)`` for ``self_attn``."""
+        model_cfg = getattr(model, "config", None)
+        text_cfg = getattr(model_cfg, "text_config", None) or model_cfg
+        attn_cfg = getattr(self_attn, "config", None) or text_cfg
+
+        q_proj = getattr(self_attn, "q_proj", None)
+        k_proj = getattr(self_attn, "k_proj", None)
+        q_out_dim = getattr(q_proj, "out_features", None)
+        k_out_dim = getattr(k_proj, "out_features", None)
+
+        head_dim = getattr(self_attn, "head_dim", None) or getattr(attn_cfg, "head_dim", None)
+        num_q_heads = (
+            getattr(self_attn, "num_heads", None)
+            or getattr(self_attn, "num_attention_heads", None)
+            or getattr(attn_cfg, "num_attention_heads", None)
+        )
+        num_kv_heads = (
+            getattr(self_attn, "num_key_value_heads", None)
+            or getattr(attn_cfg, "num_key_value_heads", None)
+        )
+
+        if head_dim is None:
+            if num_q_heads and q_out_dim:
+                head_dim = int(q_out_dim) // int(num_q_heads)
+            elif num_q_heads and getattr(attn_cfg, "hidden_size", None):
+                head_dim = int(attn_cfg.hidden_size) // int(num_q_heads)
+            else:
+                head_dim = 128
+
+        head_dim = int(head_dim)
+        if num_q_heads is None:
+            if q_out_dim:
+                num_q_heads = int(q_out_dim) // head_dim
+            elif getattr(attn_cfg, "hidden_size", None):
+                num_q_heads = int(attn_cfg.hidden_size) // head_dim
+            else:
+                num_q_heads = 32
+        num_q_heads = int(num_q_heads)
+
+        if num_kv_heads is None:
+            if k_out_dim:
+                num_kv_heads = int(k_out_dim) // head_dim
+            elif getattr(self_attn, "num_key_value_groups", None):
+                num_kv_heads = max(1, num_q_heads // int(self_attn.num_key_value_groups))
+            else:
+                num_kv_heads = num_q_heads
+        num_kv_heads = int(num_kv_heads)
+
+        return (num_q_heads, num_kv_heads, head_dim)
+
+    @staticmethod
+    def _rotate_half(x: Any) -> Any:
+        half = x.shape[-1] // 2
+        x1 = x[..., :half]
+        x2 = x[..., half:]
+        return torch.cat((-x2, x1), dim=-1)
+
+    def apply_rope_slice(
+        self,
+        q_slice: Any,
+        k_slice: Any,
+        position_embeddings: Any,
+        q_indices: Any,
+        k_indices: Any,
+        seq_len: int,
+        model: Any = None,
+    ) -> Tuple[Any, Any]:
+        """Apply rotary position embeddings to sliced ``q_slice`` ``[B, H_q, L, d_k]`` and ``k_slice`` ``[B, H_kv, N_l, d_k]``."""
+        del model
+        if (
+            torch is None
+            or not isinstance(position_embeddings, tuple)
+            or len(position_embeddings) != 2
+        ):
+            return q_slice, k_slice
+        cos, sin = position_embeddings
+        if not (torch.is_tensor(cos) and torch.is_tensor(sin)):
+            return q_slice, k_slice
+        if cos.ndim == 4 and cos.shape[0] == 3:
+            cos, sin = cos[0], sin[0]
+        if cos.ndim < 2 or cos.shape[-2] != seq_len:
+            return q_slice, k_slice
+
+        cos_q = cos.index_select(-2, q_indices.to(cos.device)).unsqueeze(1).to(q_slice.dtype)
+        sin_q = sin.index_select(-2, q_indices.to(sin.device)).unsqueeze(1).to(q_slice.dtype)
+        cos_k = cos.index_select(-2, k_indices.to(cos.device)).unsqueeze(1).to(k_slice.dtype)
+        sin_k = sin.index_select(-2, k_indices.to(sin.device)).unsqueeze(1).to(k_slice.dtype)
+
+        q_rot = (q_slice * cos_q) + (self._rotate_half(q_slice) * sin_q)
+        k_rot = (k_slice * cos_k) + (self._rotate_half(k_slice) * sin_k)
+        return q_rot, k_rot
+
     def slice_position_ids(self, position_ids: Any, keep_indices: Any, orig_len: int) -> Any:
         """Slice ``position_ids`` along its sequence axis (``dim=-1``).
 
@@ -183,6 +287,62 @@ class Qwen2VLAdapter(BaseVLMAdapter):
     def get_default_image_length(self, model: Any) -> int:
         # Qwen2-VL always expands <|image_pad|> tokens inside input_ids according to grid_thw.
         return 0
+
+    def apply_rope_slice(
+        self,
+        q_slice: Any,
+        k_slice: Any,
+        position_embeddings: Any,
+        q_indices: Any,
+        k_indices: Any,
+        seq_len: int,
+        model: Any = None,
+    ) -> Tuple[Any, Any]:
+        """Apply Qwen2-VL / Qwen2.5-VL 3D M-RoPE ``(3, B, S, head_dim)`` to sliced Q and K."""
+        if (
+            torch is None
+            or not isinstance(position_embeddings, tuple)
+            or len(position_embeddings) != 2
+        ):
+            return q_slice, k_slice
+        cos, sin = position_embeddings
+        if not (torch.is_tensor(cos) and torch.is_tensor(sin)):
+            return q_slice, k_slice
+
+        if cos.ndim == 4 and cos.shape[0] == 3 and cos.shape[-2] == seq_len:
+            model_cfg = getattr(model, "config", None) if model is not None else None
+            text_cfg = getattr(model_cfg, "text_config", None) or model_cfg
+            rope_scaling = getattr(text_cfg, "rope_scaling", None) or {}
+            mrope_section = rope_scaling.get("mrope_section", [16, 24, 24])
+            sections = list(mrope_section) * 2
+            head_dim = int(cos.shape[-1])
+            if sum(sections) == head_dim:
+                cos_1d = torch.cat(
+                    [m[i % 3] for i, m in enumerate(cos.split(sections, dim=-1))],
+                    dim=-1,
+                )
+                sin_1d = torch.cat(
+                    [m[i % 3] for i, m in enumerate(sin.split(sections, dim=-1))],
+                    dim=-1,
+                )
+                return super().apply_rope_slice(
+                    q_slice,
+                    k_slice,
+                    (cos_1d, sin_1d),
+                    q_indices,
+                    k_indices,
+                    seq_len,
+                    model=model,
+                )
+        return super().apply_rope_slice(
+            q_slice,
+            k_slice,
+            position_embeddings,
+            q_indices,
+            k_indices,
+            seq_len,
+            model=model,
+        )
 
 
 ADAPTERS: List[Type[BaseVLMAdapter]] = [
